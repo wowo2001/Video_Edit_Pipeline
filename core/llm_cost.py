@@ -22,8 +22,14 @@ MODEL_PRICING = {
 }
 
 
-def start_llm_cost_report(path):
+def start_llm_cost_report(path, *, resume=False):
     path = Path(path)
+    if resume and path.exists():
+        report = read_json(path)
+        report['status'] = 'running'
+        report.pop('completed_at', None)
+        write_json(report, path)
+        return
     write_json(
         {
             "scope": "LLM API token usage only; excludes TTS/STT, storage, download and rendering costs.",

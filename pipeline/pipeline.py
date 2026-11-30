@@ -24,10 +24,31 @@ from pipeline.main_metadata import load_metadata, save_metadata, sync_assets, re
 from services.chatgpt import ChatGPT
 from services.post_cut_service import PostCutService
 from services.volcengine import Volcengine
-from services.google_drive import upload_to_drive
+from services.google_drive import upload_to_drive, reserve_drive_file_id
 from pathlib import Path
 from core.demucs import extract_vocals_demucs
 from services.s3 import S3
+
+
+# Stable names are persisted in each episode's metadata, independent of display numbers.
+MAIN_STEPS = (
+    ('prepare_source', '1. 下载原片并生成整集母版'),
+    ('extract_audio', '2. 提取音频'),
+    ('demucs', '2.1 人声分离'),
+    ('transcribe', '3. 字幕识别'),
+    ('diarize', '3.1 语音分类'),
+    ('recognise_speaker', '3.2 人物识别'),
+    ('generate_story', '3.3 生成故事 拆分场景'),
+    ('generate_script', '4. AI 脚本'),
+    ('tts', '5. TTS'),
+    ('cut', '6. 剪辑'),
+    ('mix', '7. 混音'),
+    ('concat', '8. 拼接'),
+    ('postprocess', '9–12. 成片字幕与最终渲染'),
+    ('s3_upload', '13. 上传整集母版到 S3'),
+    ('database', '14. 写入数据库'),
+    ('drive_upload', '15. 上传成片到 Drive'),
+)
 
 
 class AutoVideoPipeline:
@@ -154,44 +175,29 @@ class AutoVideoPipeline:
             )
         self._write_media(media)
 
-    def run(
-        self,
-        urls,
-        title,
-        episode,
-        upload=False,
-        background_music=None,
-        background_music_volume=None,
-        preprocess_profile=None,
-    ):
-
-        if type(episode) is not int or episode < 1:
-            raise ValueError('episode 必须是正整数')
-        if preprocess_profile is None:
-            raise ValueError("请先用 main.py 或 configure_main.bat 配置整批素材预处理")
-        validate_profile(preprocess_profile, title)
-        start_llm_cost_report(self.project_paths.llm_cost_report)
-
-        print("========== 1. 下载原片并生成整集母版（一次裁剪、模糊、压缩） ==========")
-        media_data = prepare_episode(urls, self.project_paths, preprocess_profile)
+    def _prepare_source(self, urls, title, episode, profile):
+        media_data = prepare_episode(urls, self.project_paths, profile)
         media_data['main'].update(drama_title=title, episode=episode)
         self._write_media(media_data)
 
-        print("========== 2. 提取音频 ==========")
-
-        media_data = read_json(self.project_paths.media)
+    def _extract_audio(self):
+        media_data, main_media = self._read_main_media()
         # Recognise the assembled master's own audio, so multi-source joins and
         # database timestamps use exactly the same timeline as the S3 video.
         master_id = media_data["main"]["source_master"]["fingerprint"][:16]
         audio_path = self.project_paths.audio_dir / f"master_{master_id}.mp3"
         export_audio(Path(media_data["main"]["source_video_path"]), audio_path)
-        vocals_path = extract_vocals_demucs(audio_path)
-        shutil.copy2(vocals_path, self.project_paths.audio)
-        media_data["main"]["raw_audio_path"] = str(audio_path)
-        media_data["main"]["vocals_audio_path"] = str(self.project_paths.audio)
+        main_media["raw_audio_path"] = str(audio_path)
         self._write_media(media_data)
 
-        print("========== 3. 字幕识别 ==========")
+    def _separate_vocals(self):
+        media_data, main_media = self._read_main_media()
+        vocals_path = extract_vocals_demucs(Path(main_media['raw_audio_path']))
+        shutil.copy2(vocals_path, self.project_paths.audio)
+        main_media['vocals_audio_path'] = str(self.project_paths.audio)
+        self._write_media(media_data)
+
+    def _transcribe(self):
         media_data, main_media = self._read_main_media()
         Volcengine().transcribe_audio(main_media["vocals_audio_path"], self.project_paths.subtitles)
         main_media["subtitles"] = {
@@ -200,7 +206,8 @@ class AutoVideoPipeline:
         }
         self._write_media(media_data)
 
-        print("========== 3.1 语音分类 ==========")
+    def _diarize(self):
+        _, main_media = self._read_main_media()
         from core.speechbrain import SpeechBrain
         SpeechBrain().diarize(
             main_media["vocals_audio_path"],
@@ -212,37 +219,22 @@ class AutoVideoPipeline:
             assignment_margin=0.03,
         )
 
-        print("========== 3.2 人物识别 ==========")
+    def _recognise_speaker(self):
         strip_srt(self.project_paths.subtitles['srt'], self.project_paths.subtitles['stripped_srt'], keep_index=False)
         ChatGPT(usage_report_path=self.project_paths.llm_cost_report).recognise_speaker(self.project_paths.subtitles['stripped_srt'], self.project_paths.speaker_mapping)
         apply_speaker_mapping(self.project_paths.subtitles['srt'], self.project_paths.speaker_mapping)
         
-        print("========== 3.3 生成故事 拆分场景 ==========")
+    def _generate_story(self):
         strip_srt(self.project_paths.subtitles['srt'], self.project_paths.subtitles['stripped_srt'], keep_index=True)
         ChatGPT(usage_report_path=self.project_paths.llm_cost_report).generate_story(self.project_paths.subtitles['stripped_srt'], self.project_paths.story)
         
 
-        print("========== 4. AI 脚本 ==========")
+    def _generate_script(self):
         ChatGPT(usage_report_path=self.project_paths.llm_cost_report).generate_script(self.project_paths.subtitles['stripped_srt'], self.project_paths.script, self.project_paths.story)
         apply_timeline(self.project_paths.script, self.project_paths.subtitles['json'], self.project_paths.story)
         save_script(self.project_paths, read_json(self.project_paths.script))
 
-        print("========== 5. TTS ==========")
-
-        self._generate_script_tts()
-
-        print("========== 6. 剪辑 ==========")
-
-        self._cut_script_videos()
-
-        print("========== 7. 混音 ==========")
-
-        self._mix_script_audio()
-
-        print("========== 8. 拼接 ==========")
-
-        self._concat_script_videos()
-
+    def _postprocess(self, profile, background_music, background_music_volume):
         music = None
         if background_music:
             music = resolve_background_music(background_music)
@@ -250,16 +242,14 @@ class AutoVideoPipeline:
                                else music.get("default_volume", 0.08))
         MainPostProcessor(self.project_paths).run(
             None, None,
-            caption_layout=preprocess_profile.get("caption_layout", DEFAULT_CAPTION_LAYOUT),
-            text_layout=preprocess_profile.get("overlay_layout"),
-            background_opacity=preprocess_profile.get('background_opacity'),
+            caption_layout=profile.get("caption_layout", DEFAULT_CAPTION_LAYOUT),
+            text_layout=profile.get("overlay_layout"),
+            background_opacity=profile.get('background_opacity'),
             background_music=music,
         )
-        media_data, main_media = self._read_main_media()
-        render = load_metadata(self.project_paths)['render']
-        subtitle = render['subtitle']
 
-        print("========== 13. 上传整集母版到 S3 ==========")
+    def _upload_source(self):
+        media_data, main_media = self._read_main_media()
         master = main_media["source_master"]
         prefix = f"videos/masters/v{master['version']}/{master['fingerprint']}"
         s3 = S3()
@@ -278,17 +268,98 @@ class AutoVideoPipeline:
         self._write_media(media_data)
         print(f"视频已上传到 S3: {s3_url}")
 
-        print("========== 14. 写入数据库 ==========")
+    def _save_database(self, title, episode):
+        _, main_media = self._read_main_media()
+        s3_url = main_media['source_master']['video_url']
         database_result = PostCutService().save_episode_to_db(self.project_paths, s3_url, title, episode)
         metadata = load_metadata(self.project_paths)
         metadata['database'] = database_result
         save_metadata(self.project_paths, metadata)
 
-        print("========== 15. 上传成片到 Drive ==========")
-        if upload:
-            safe_file_name = safe_filename(subtitle or title)
-            output_path = self.project_paths.root / f"{safe_file_name}.mp4"
-            shutil.copy2(main_media["final_video_path"], output_path)
-            upload_to_drive(output_path, folder_name=title,
-                            filename=f"第{episode}集_{safe_file_name}.mp4")
-        finish_llm_cost_report(self.project_paths.llm_cost_report)
+    def _upload_drive(self, title, episode):
+        _, main_media = self._read_main_media()
+        metadata = load_metadata(self.project_paths)
+        safe_file_name = safe_filename(metadata['render']['subtitle'] or title)
+        output_path = self.project_paths.root / f"{safe_file_name}.mp4"
+        shutil.copy2(main_media['final_video_path'], output_path)
+        # Reserve the ID before uploading, so retrying an interrupted upload
+        # targets the same Drive file rather than creating a duplicate.
+        drive = metadata.setdefault('drive', {})
+        if not drive.get('file_id'):
+            drive['file_id'] = reserve_drive_file_id()
+        drive.update(filename=f"第{episode}集_{safe_file_name}.mp4", status='uploading')
+        save_metadata(self.project_paths, metadata)
+        upload_to_drive(output_path, folder_name=title, filename=drive['filename'],
+                        file_id=drive['file_id'])
+        drive['status'] = 'completed'
+        save_metadata(self.project_paths, metadata)
+
+    def run(self, urls, title, episode, upload=False, background_music=None,
+            background_music_volume=None, preprocess_profile=None):
+        if type(episode) is not int or episode < 1:
+            raise ValueError('episode 必须是正整数')
+        metadata = load_metadata(self.project_paths)
+        state = metadata.get('pipeline')
+        if state and state['status'] == 'completed':
+            print(f'[跳过] {title} 第{episode}集已全部完成', flush=True)
+            return
+        if preprocess_profile is None:
+            raise ValueError('请先配置整批素材预处理')
+        validate_profile(preprocess_profile, title)
+        if not state:
+            if self.project_paths.metadata.exists():
+                print('[初始化] metadata没有断点记录，从第一步开始记录', flush=True)
+            state = {'status': 'running', 'next_step': MAIN_STEPS[0][0], 'error': None}
+            metadata.update(drama_title=title, episode=episode, pipeline=state)
+            save_metadata(self.project_paths, metadata)
+        names = [name for name, _ in MAIN_STEPS]
+        start = names.index(state['next_step'])
+        start_llm_cost_report(self.project_paths.llm_cost_report, resume=True)
+        actions = {
+            'prepare_source': lambda: self._prepare_source(urls, title, episode, preprocess_profile),
+            'extract_audio': self._extract_audio,
+            'demucs': self._separate_vocals,
+            'transcribe': self._transcribe,
+            'diarize': self._diarize,
+            'recognise_speaker': self._recognise_speaker,
+            'generate_story': self._generate_story,
+            'generate_script': self._generate_script,
+            'tts': self._generate_script_tts,
+            'cut': self._cut_script_videos,
+            'mix': self._mix_script_audio,
+            'concat': self._concat_script_videos,
+            'postprocess': lambda: self._postprocess(preprocess_profile, background_music, background_music_volume),
+            's3_upload': self._upload_source,
+            'database': lambda: self._save_database(title, episode),
+            'drive_upload': lambda: self._upload_drive(title, episode),
+        }
+        for index, (name, label) in enumerate(MAIN_STEPS):
+            if index < start:
+                print(f'[跳过] {label}', flush=True)
+                continue
+            metadata = load_metadata(self.project_paths)
+            if name == 'drive_upload' and not upload:
+                metadata['pipeline'].update(status='ready', error=None)
+                save_metadata(self.project_paths, metadata)
+                finish_llm_cost_report(self.project_paths.llm_cost_report)
+                return
+            metadata['pipeline'].update(status='running', next_step=name, error=None)
+            save_metadata(self.project_paths, metadata)
+            print(f'========== {label} ==========', flush=True)
+            try:
+                actions[name]()
+                if index == len(MAIN_STEPS)-1:
+                    finish_llm_cost_report(self.project_paths.llm_cost_report)
+                # Reload because the step may have saved script, assets or titles.
+                metadata = load_metadata(self.project_paths)
+                metadata['pipeline'] = {
+                    'status': 'completed' if index == len(MAIN_STEPS)-1 else 'running',
+                    'next_step': names[index+1] if index+1 < len(names) else None,
+                    'error': None,
+                }
+                save_metadata(self.project_paths, metadata)
+            except BaseException as error:
+                metadata = load_metadata(self.project_paths)
+                metadata['pipeline'] = {'status': 'failed', 'next_step': name, 'error': str(error)}
+                save_metadata(self.project_paths, metadata)
+                raise

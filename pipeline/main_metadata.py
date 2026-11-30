@@ -36,7 +36,9 @@ def load_metadata(paths):
 
 
 def save_metadata(paths, metadata):
-    write_json(metadata, paths.metadata)
+    temporary = paths.metadata.with_suffix('.json.tmp')
+    write_json(metadata, temporary)
+    temporary.replace(paths.metadata)
 
 
 def sync_assets(paths, main):

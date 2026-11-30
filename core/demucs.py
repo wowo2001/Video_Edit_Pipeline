@@ -9,6 +9,16 @@ from core.ffmpeg import get_duration
 CHUNK_SECONDS = 5 * 60
 
 
+def _complete_audio(path: Path, expected_duration: float) -> bool:
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        duration = get_duration(path)
+        return math.isfinite(duration) and duration > 0 and abs(duration - expected_duration) <= 0.5
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _demucs_workspace(input_path: Path) -> Path:
     """Return a per-input workspace so separate jobs cannot overwrite each other."""
     identity = str(input_path.resolve()).encode("utf-8")
@@ -46,25 +56,28 @@ def extract_vocals_demucs(input_path: Path):
     chunks_dir = workspace / "chunks"
     demucs_output_dir = workspace / "separated"
     vocals_mp3_path = workspace / "vocals.mp3"
-    if vocals_mp3_path.exists():
-        return vocals_mp3_path
-
-    chunks_dir.mkdir(parents=True, exist_ok=True)
     duration = get_duration(input_path)
     if duration <= 0:
         raise ValueError(f"待分离音频时长无效: {input_path}")
+    if _complete_audio(vocals_mp3_path, duration):
+        return vocals_mp3_path
+
+    chunks_dir.mkdir(parents=True, exist_ok=True)
     chunk_paths = _split_audio(input_path, chunks_dir, duration)
 
     vocal_wavs = []
     for chunk_path in chunk_paths:
         vocal_wav = demucs_output_dir / "htdemucs" / chunk_path.stem / "vocals.wav"
-        if not vocal_wav.exists():
+        chunk_duration = get_duration(chunk_path)
+        if not _complete_audio(vocal_wav, chunk_duration):
+            if vocal_wav.exists():
+                print(f"人声缓存不完整，重新分离: {chunk_path.name}", flush=True)
             run_cmd([
                 "demucs", "-n", "htdemucs", "--two-stems=vocals",
                 "--out", str(demucs_output_dir), str(chunk_path),
             ])
-        if not vocal_wav.exists():
-            raise FileNotFoundError(f"Demucs 未生成分离人声: {vocal_wav}")
+            if not _complete_audio(vocal_wav, chunk_duration):
+                raise ValueError(f"Demucs 未生成完整人声: {vocal_wav}")
         vocal_wavs.append(vocal_wav)
 
     filelist_path = workspace / "vocals_chunks.txt"
@@ -76,4 +89,6 @@ def extract_vocals_demucs(input_path: Path):
         "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(filelist_path),
         "-c:a", "libmp3lame", "-q:a", "2", str(vocals_mp3_path),
     ])
+    if not _complete_audio(vocals_mp3_path, duration):
+        raise ValueError(f"合并人声时长不完整: {vocals_mp3_path}")
     return vocals_mp3_path

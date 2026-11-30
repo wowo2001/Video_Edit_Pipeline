@@ -2,6 +2,7 @@
 import os
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from googleapiclient.errors import HttpError
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 import pickle
@@ -9,7 +10,7 @@ import pickle
 from config import SCOPES
 from core.path import ProjectPaths
 
-def upload_to_drive(file_path, folder_name=None, filename=None):
+def _drive_service():
     creds = None
 
     with open(ProjectPaths().pickle, "rb") as token:
@@ -27,7 +28,15 @@ def upload_to_drive(file_path, folder_name=None, filename=None):
         with open(ProjectPaths().pickle, "wb") as token:
             pickle.dump(creds, token)
 
-    service = build("drive", "v3", credentials=creds)
+    return build("drive", "v3", credentials=creds)
+
+
+def reserve_drive_file_id():
+    return _drive_service().files().generateIds(count=1, space='drive').execute()['ids'][0]
+
+
+def upload_to_drive(file_path, folder_name=None, filename=None, *, file_id=None):
+    service = _drive_service()
 
     # 👇 自动创建/获取文件夹
     print(f"🔍 查找文件夹: {folder_name}")
@@ -42,14 +51,24 @@ def upload_to_drive(file_path, folder_name=None, filename=None):
 
     if folder_id:
         file_metadata["parents"] = [folder_id]
+    if file_id:
+        file_metadata['id'] = file_id
 
     media = MediaFileUpload(file_path, resumable=True)
 
-    file = service.files().create(
-        body=file_metadata,
-        media_body=media,
-        fields="id"
-    ).execute()
+    try:
+        file = service.files().create(
+            body=file_metadata, media_body=media, fields="id"
+        ).execute()
+    except HttpError as error:
+        if not file_id or error.resp.status != 409:
+            raise
+        # The previous request may have completed before its response was saved.
+        # Reusing its reserved ID updates the same file, including manual rerenders.
+        file = service.files().update(
+            fileId=file_id, body={'name': file_metadata['name']},
+            media_body=MediaFileUpload(file_path, resumable=True), fields='id'
+        ).execute()
 
     return file.get("id")
 
