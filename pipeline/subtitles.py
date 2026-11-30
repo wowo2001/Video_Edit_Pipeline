@@ -32,7 +32,7 @@ def apply_speaker_mapping(subtitles_path, mapping_path):
 def apply_timeline(script_path, subtitles_path, story_path=None):
     script = read_json(script_path)
     utterances = read_json(subtitles_path)["utterances"]
-    from pipeline.scenes import NARRATION_ONLY, WITH_DIALOGUE, normalize_segment_type
+    from pipeline.scenes import WITH_DIALOGUE, normalize_segment_type
     scenes = read_json(story_path).get("场景", []) if story_path else []
 
     def build_clip(index_list):
@@ -54,24 +54,16 @@ def apply_timeline(script_path, subtitles_path, story_path=None):
 
     if "hook" in script:
         script["hook"]["clip"] = build_clip(script["hook"].get("clip", []))
-    previous = -1
     for place, section in enumerate(script.get("clips", []), 1):
-        segment_type = normalize_segment_type(section.get("type", WITH_DIALOGUE))
+        normalize_segment_type(section.get("type", WITH_DIALOGUE))
         if section.get("place") != place:
             raise ValueError("正文 place 必须从 1 连续递增")
         section["clip"] = build_clip(section.get("clip", []))
         first, last = section["clip"][0]["index"], section["clip"][-1]["index"]
-        if first <= previous:
-            raise ValueError("正文画面索引不能重复或倒退")
-        previous = last
         if scenes:
             scene = next((s for s in scenes if s["开始SRT"] <= first <= last <= s["结束SRT"]), None)
             if scene is None:
                 raise ValueError("正文 clip 必须属于同一个已知场景")
-            if segment_type == NARRATION_ONLY:
-                section["visual_bounds"] = {
-                    "start": utterances[scene["开始SRT"]]["start_time"],
-                    "end": utterances[scene["结束SRT"]]["end_time"]}
     write_json(script, script_path)
 
 

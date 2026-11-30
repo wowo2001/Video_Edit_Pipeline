@@ -159,10 +159,9 @@ function drawPortrait() {
         const layout = overlayLayout()[key];
         portraitCtx.font = `${layout.font_size}px CaptionPreview`;
         portraitCtx.fillStyle = key === 'popup' ? 'white' : '#FFCC00';
-        if (key === 'popup') {
-            portraitCtx.strokeStyle = 'black'; portraitCtx.lineWidth = 6;
-            portraitCtx.strokeText(text, 540, layout.y);
-        }
+        portraitCtx.strokeStyle = 'black'; portraitCtx.lineWidth = 6;
+        portraitCtx.lineJoin = 'round';
+        portraitCtx.strokeText(text, 540, layout.y);
         portraitCtx.fillText(text, 540, layout.y);
     }
     portraitCtx.restore();

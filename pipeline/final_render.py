@@ -86,13 +86,14 @@ def render_final_video(source, destination, srt_path, title, subtitle, caption_l
                         f"fontcolor={color}:fontsize={size}:x={x}:y={y}"+extra)
 
             heading, subheading, popup = (text_layout[k] for k in ("title", "subtitle", "popup"))
-            filters[0] += ","+text_filter(title or "", "title.txt", heading["font_size"], "0xFFCC00", "(w-text_w)/2", heading["y"])
+            filters[0] += ","+text_filter(title or "", "title.txt", heading["font_size"], "0xFFCC00", "(w-text_w)/2", heading["y"],
+                                        ":borderw=3:bordercolor=black")
             for i, line in enumerate(str(subtitle or "").splitlines()):
                 y = subheading["y"]+i*round(subheading["font_size"]*1.25)
                 if y+subheading["font_size"] > 1920:
                     raise ValueError("副标题超出竖屏底部，请上移或减小字号")
                 filters[0] += ","+text_filter(line, f"subtitle_{i}.txt", subheading["font_size"], "0xFFCC00",
-                                            "(w-text_w)/2", y)
+                                            "(w-text_w)/2", y, ":borderw=3:bordercolor=black")
             for i, item in enumerate(popup_comments or []):
                 start = float(item["start_time"])
                 if not math.isfinite(start) or start < 0:

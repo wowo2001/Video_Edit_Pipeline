@@ -93,13 +93,9 @@ class AutoVideoPipeline:
             if segment_type == NARRATION_ONLY:
                 if source_duration is None:
                     source_duration = probe_source(main_media["source_video_path"])["duration"]
-                bounds = item.get("visual_bounds", {"start": 0, "end": source_duration*1000})
-                lower = ms_to_seconds(bounds["start"])
-                upper = min(source_duration, ms_to_seconds(bounds["end"]))
                 start, end = fit_forward_video_range(
-                    ms_to_seconds(item["clip"][0]["start"])-lower,
-                    ms_to_seconds(item["narrative"]["length"]), upper-lower)
-                start, end = start+lower, end+lower
+                    ms_to_seconds(item["clip"][0]["start"]),
+                    ms_to_seconds(item["narrative"]["length"]), source_duration)
                 clip_media["video_path"] = str(cut_video_range(
                     main_media["source_video_path"],
                     self.project_paths.clips / f"clip_{item['place']}.mp4", start, end))
@@ -263,14 +259,7 @@ class AutoVideoPipeline:
         render = load_metadata(self.project_paths)['render']
         subtitle = render['subtitle']
 
-        print("========== 13. 上传成片到 Drive ==========")
-        if upload:
-            safe_file_name = safe_filename(subtitle or title)
-            output_path = self.project_paths.root / f"{safe_file_name}.mp4"
-            shutil.copy2(main_media["final_video_path"], output_path)
-            upload_to_drive(output_path, folder_name=title)
-    
-        print("========== 14. 上传整集母版到 S3 ==========")
+        print("========== 13. 上传整集母版到 S3 ==========")
         master = main_media["source_master"]
         prefix = f"videos/masters/v{master['version']}/{master['fingerprint']}"
         s3 = S3()
@@ -289,9 +278,17 @@ class AutoVideoPipeline:
         self._write_media(media_data)
         print(f"视频已上传到 S3: {s3_url}")
 
-        print("========== 15. 写入数据库 ==========")
+        print("========== 14. 写入数据库 ==========")
         database_result = PostCutService().save_episode_to_db(self.project_paths, s3_url, title, episode)
         metadata = load_metadata(self.project_paths)
         metadata['database'] = database_result
         save_metadata(self.project_paths, metadata)
+
+        print("========== 15. 上传成片到 Drive ==========")
+        if upload:
+            safe_file_name = safe_filename(subtitle or title)
+            output_path = self.project_paths.root / f"{safe_file_name}.mp4"
+            shutil.copy2(main_media["final_video_path"], output_path)
+            upload_to_drive(output_path, folder_name=title,
+                            filename=f"第{episode}集_{safe_file_name}.mp4")
         finish_llm_cost_report(self.project_paths.llm_cost_report)

@@ -114,9 +114,6 @@ def pixel_box(box, width, height):
 
 
 def check_geometry(info, profile):
-    ref = profile["reference"]
-    if abs((info["width"]/info["height"])/(ref["width"]/ref["height"])-1) > .02:
-        raise SourceGeometryError("本集宽高比与选区参考视频不同，已跳过；请单独配置后重试")
     if not info["has_audio"]:
         raise ValueError("素材没有原声音轨")
     pixel_box(profile["crop"], info["width"], info["height"])

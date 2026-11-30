@@ -20,7 +20,7 @@ class ScriptPromptTests(unittest.TestCase):
         self.result = {'hook':{'narrative':{'content':'原声之后的悬念'},'clip':[4,5]},
             'clips':[{'place':1,'narrative':{'content':'原声之前的必要背景'},'clip':[1,2]}]}
 
-    def test_mixed_types_preserve_timeline_and_pure_narration_scene_bounds(self):
+    def test_mixed_types_preserve_timeline_without_subtitle_time_bounds(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script, subtitles, story = (root/name for name in ('script.json', 'subtitles.json', 'story.json'))
@@ -36,10 +36,30 @@ class ScriptPromptTests(unittest.TestCase):
                                        for i in range(6)]}, subtitles)
             apply_timeline(script, subtitles, story)
             result = json.loads(script.read_text(encoding='utf-8'))
-            self.assertEqual(result['clips'][0]['visual_bounds'], {'start': 0, 'end': 2900})
+            self.assertNotIn('visual_bounds', result['clips'][0])
             self.assertEqual(result['clips'][1]['clip'][0]['start'], 3000)
             self.assertEqual(result['clips'][0]['type'], 'narration_only')
             self.assertNotIn('visual_bounds', result['clips'][1])
+
+    def test_timeline_allows_reordered_segments_but_rejects_reverse_ids_inside_segment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script, subtitles = root/'script.json', root/'subtitles.json'
+            result = json.loads(json.dumps(self.result))
+            result['clips'] = [
+                {'place': 1, 'narrative': {'content': '先讲后面的背景'}, 'clip': [4, 5]},
+                {'place': 2, 'narrative': {'content': '再回到前面的事件'}, 'clip': [1, 2]}]
+            write_json({'utterances': [{'text': str(i), 'start_time': i*1000, 'end_time': i*1000+900}
+                                       for i in range(6)]}, subtitles)
+            write_json(result, script)
+            apply_timeline(script, subtitles)
+            expanded = json.loads(script.read_text(encoding='utf-8'))
+            self.assertEqual([row['clip'][0]['index'] for row in expanded['clips']], [4, 1])
+            for invalid in ([2, 1], [1, 1]):
+                result['clips'][1]['clip'] = invalid
+                write_json(result, script)
+                with self.assertRaisesRegex(ValueError, '连续递增'):
+                    apply_timeline(script, subtitles)
 
     def test_all_scenes_and_original_global_subtitle_ids_are_kept(self):
         data = build_script_input(self.subtitles,self.story)

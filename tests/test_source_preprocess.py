@@ -24,9 +24,10 @@ class SourcePreprocessTests(unittest.TestCase):
         self.assertEqual(pixel_box(self.profile["crop"], 1920, 1080), (240, 0, 1440, 1080))
         check_geometry(dict(self.info, width=1920, height=1080), self.profile)
 
-    def test_wrong_aspect_is_skipped_instead_of_misapplying_mask(self):
-        with self.assertRaises(SourceGeometryError):
-            check_geometry(dict(self.info, width=960), self.profile)
+    def test_different_aspect_uses_the_saved_relative_regions(self):
+        info = dict(self.info, width=960)
+        check_geometry(info, self.profile)
+        self.assertEqual(pixel_box(self.profile['crop'], info['width'], info['height']), (120, 0, 720, 720))
 
     def test_smaller_parts_are_not_upscaled(self):
         small = dict(self.info, width=640, height=360)

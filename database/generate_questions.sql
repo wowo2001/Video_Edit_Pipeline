@@ -6,5 +6,7 @@ FROM public.scene AS s
 JOIN public.source_story AS ss
   ON s.drama_title = ss.drama_title
  AND s.video_url = ss.video_url
-WHERE s.drama_title = '雍正王朝'
-  AND s.id > 1173;
+WHERE s.drama_title = '大明王朝1566'
+ORDER BY
+    s.episode ASC,
+    s.id ASC;

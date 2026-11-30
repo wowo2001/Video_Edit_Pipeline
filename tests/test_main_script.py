@@ -32,11 +32,10 @@ class MainScriptTests(unittest.TestCase):
     @patch('pipeline.pipeline.probe_source', return_value={'duration': 60})
     @patch('pipeline.pipeline.cut_video_range', return_value='pure.mp4')
     @patch('pipeline.pipeline.cut_video', return_value='dialogue.mp4')
-    def test_cut_dispatch_and_scene_boundary(self, dialogue, pure, probe):
+    def test_cut_dispatch_uses_full_narration_duration(self, dialogue, pure, probe):
         self.pipeline._cut_script_videos()
         self.assertEqual(pure.call_count, 1)
-        # Shift back within the same scene instead of showing the next scene.
-        self.assertEqual(pure.call_args.args[2:], (19, 22))
+        self.assertEqual(pure.call_args.args[2:], (20, 23))
         self.assertEqual(dialogue.call_count, 3)
         self.assertEqual(dialogue.call_args_list[0].kwargs['narration_position'], 'after')
         self.assertTrue(dialogue.call_args_list[1].kwargs['keep_gaps'])
@@ -65,12 +64,17 @@ class MainScriptTests(unittest.TestCase):
     @patch('pipeline.pipeline.probe_source', return_value={'duration': 60})
     @patch('pipeline.pipeline.cut_video_range')
     @patch('pipeline.pipeline.cut_video', return_value='hook.mp4')
-    def test_narration_longer_than_scene_is_rejected(self, dialogue, pure, probe):
-        self.script['clips'][0]['narrative']['length'] = 13000
+    def test_episode21_narration_can_extend_past_last_dialogue(self, dialogue, pure, probe):
+        probe.return_value = {'duration': 2820}
+        self.script['clips'] = [self.script['clips'][0]]
+        self.script['clips'][0].update(
+            clip=[{'start': 2139840, 'end': 2150940}],
+            visual_bounds={'start': 2139840, 'end': 2150940})
+        self.script['clips'][0]['narrative']['length'] = 14832
         write_json(self.script, self.paths.script)
-        with self.assertRaisesRegex(ValueError, '无法承载'):
-            self.pipeline._cut_script_videos()
-        pure.assert_not_called()
+        self.pipeline._cut_script_videos()
+        self.assertAlmostEqual(pure.call_args.args[2], 2139.840)
+        self.assertAlmostEqual(pure.call_args.args[3], 2154.672)
 
 
 if __name__ == '__main__':

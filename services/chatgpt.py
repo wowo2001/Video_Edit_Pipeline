@@ -79,10 +79,10 @@ class ChatGPT:
             caller = caller.f_back
         return self.config["models"][caller.f_code.co_name]
 
-    def _complete(self, prompt):
+    def _complete(self, prompt, **options):
         stage, model = self._calling_stage(), self._model()
         response = self.client.chat.completions.create(
-            model=model, messages=[{"role": "user", "content": prompt}]
+            model=model, messages=[{"role": "user", "content": prompt}], **options
         )
         record_llm_usage(self.usage_report_path, self.provider, stage, model, response.usage)
         return response.choices[0].message.content
@@ -112,7 +112,9 @@ class ChatGPT:
         return result["popup_comments"], result["title"]
 
     def recognise_speaker(self, subtitles_path, mapping_path):
-        mapping = json.loads(self._complete(build_recognise_speaker_prompt(subtitles_path.read_text(encoding="utf-8"))).strip())
+        prompt = build_recognise_speaker_prompt(subtitles_path.read_text(encoding="utf-8"))
+        options = {"reasoning_effort": "high"} if self.provider == "openai" else {}
+        mapping = json.loads(self._complete(prompt, **options).strip())
         write_json(mapping, mapping_path, ensure_ascii=False, indent=2)
 
     def recognise_parliament_speakers(self, source_context, speaker_lines):
