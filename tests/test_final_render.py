@@ -81,6 +81,13 @@ class FinalRenderIntegrationTests(unittest.TestCase):
         self.assertTrue(all(stream['codec_type']=='audio' for stream in data['streams']))
         self.assertAlmostEqual(float(data['format']['duration']),4,delta=.15)
 
+    def test_preview_seeks_source_and_encodes_only_requested_range(self):
+        output = self.root/'preview.mp4'
+        result = render_final_video(self.source, output, self.srt, '预览', '', self.layout,
+                                    speed=1, source_start=1, source_duration=3)
+        self.assertAlmostEqual(result['video']['duration'], 3, delta=.1)
+        self.assertEqual(result['video_encode_passes'], 1)
+
     def test_blurred_background_preserves_custom_text_positions_and_sharp_picture(self):
         output = self.root/'custom_text.mp4'
         render_final_video(self.source, output, self.srt, '顶部标题', '底部副标题',

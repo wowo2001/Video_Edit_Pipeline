@@ -40,7 +40,7 @@ def overlay_layout(value=None):
     return result
 
 
-def validate_caption_layout(layout):
+def validate_caption_layout(layout, canvas_size=(1080, 1920)):
     if not isinstance(layout, dict):
         raise ValueError("字幕布局必须是对象")
     for key in DEFAULT_CAPTION_LAYOUT:
@@ -50,10 +50,11 @@ def validate_caption_layout(layout):
     size, lines = layout["font_size"], layout["max_lines"]
     if not 24 <= size <= 96 or not 1 <= lines <= 4:
         raise ValueError("字幕字号应为 24–96，最多行数应为 1–4")
-    if not 160 <= width <= 1080 or not 0 <= x <= 1080-width:
-        raise ValueError("字幕总宽度或水平位置超出竖屏")
-    if not 0 <= y <= 1920-caption_box_height(layout):
-        raise ValueError("字幕区域超出竖屏底部，请上移或减少行数/字号")
+    canvas_width, canvas_height = canvas_size
+    if not 160 <= width <= canvas_width or not 0 <= x <= canvas_width-width:
+        raise ValueError("字幕总宽度或水平位置超出画面")
+    if not 0 <= y <= canvas_height-caption_box_height(layout):
+        raise ValueError("字幕区域超出画面底部，请上移或减少行数/字号")
     return layout
 
 
@@ -99,18 +100,18 @@ def _ass_time(ms):
     return f"{cs//360000}:{cs//6000%60:02d}:{cs//100%60:02d}.{cs%100:02d}"
 
 
-def write_caption_ass(rows, destination, layout):
+def write_caption_ass(rows, destination, layout, canvas_size=(1080, 1920)):
     """Keep width/line limits; overflow becomes sequential pages in the same cue."""
     from core.ffmpeg import FONT_PATH, FONT_FAMILY
-    validate_caption_layout(layout)
+    validate_caption_layout(layout, canvas_size)
     font = ImageFont.truetype(str(FONT_PATH), layout["font_size"])
     # ASS sizes its em box using ascent+descent; match the pixel size measured
     # by Pillow and the browser so UI width and wrapping agree with libass.
     ass_size = sum(font.getmetrics())
     header = f"""[Script Info]
 ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
+PlayResX: {canvas_size[0]}
+PlayResY: {canvas_size[1]}
 WrapStyle: 2
 ScaledBorderAndShadow: yes
 [V4+ Styles]
@@ -143,7 +144,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return Path(destination)
 
 
-def burn_box_captions(input_video, output_video, ass_file):
+def burn_box_captions(input_video, output_video, ass_file, *, source_start=0, source_duration=None):
     """Use local temporary names to avoid Windows drive/quote filter escaping."""
     import shutil
     import subprocess
@@ -154,7 +155,9 @@ def burn_box_captions(input_video, output_video, ass_file):
         shutil.copy2(ass_file, folder/"captions.ass")
         (folder/"fonts").mkdir()
         shutil.copy2(FONT_PATH, folder/"fonts"/FONT_PATH.name)
-        subprocess.run(["ffmpeg", "-y", "-i", str(Path(input_video).resolve()),
+        command = ["ffmpeg", "-y", "-ss", str(source_start), "-i", str(Path(input_video).resolve()),
             "-vf", "ass=filename=captions.ass:fontsdir=fonts", "-c:v", "libx264",
-            "-crf", "23", "-preset", "fast", "-c:a", "copy", str(Path(output_video).resolve())],
-            cwd=folder, check=True)
+            "-crf", "23", "-preset", "fast", "-c:a", "copy"]
+        if source_duration is not None:
+            command += ['-t', str(source_duration)]
+        subprocess.run([*command, str(Path(output_video).resolve())], cwd=folder, check=True)

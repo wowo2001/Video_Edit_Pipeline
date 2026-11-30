@@ -40,7 +40,8 @@ def export_recognition_audio(source, destination, speed=MAIN_SPEED):
 def render_final_video(source, destination, srt_path, title, subtitle, caption_layout,
                        popup_comments=None, *, speed=MAIN_SPEED, music_path=None,
                        music_volume=.08, gif_path=None, ass_path=None, text_layout=None,
-                       background_opacity=DEFAULT_BACKGROUND_OPACITY):
+                       background_opacity=DEFAULT_BACKGROUND_OPACITY,
+                       source_start=0, source_duration=None):
     """Speed first, then lay out text/animation on the final 1080x1920 clock."""
     speed = validate_speed(speed)
     background_opacity = validate_background_opacity(background_opacity)
@@ -56,7 +57,16 @@ def render_final_video(source, destination, srt_path, title, subtitle, caption_l
     info = probe_source(source)
     if not info["has_audio"]:
         raise ValueError("拼接成片没有音轨")
-    duration = info["duration"]/speed
+    source_start = float(source_start)
+    if not math.isfinite(source_start) or not 0 <= source_start < info['duration']:
+        raise ValueError('预览起点超出源视频')
+    available = info['duration']-source_start
+    if source_duration is not None:
+        source_duration = float(source_duration)
+        if not math.isfinite(source_duration) or source_duration <= 0:
+            raise ValueError('预览时长必须大于零')
+        available = min(available, source_duration)
+    duration = available/speed
     destination.parent.mkdir(parents=True, exist_ok=True)
     ass_path = Path(ass_path) if ass_path else destination.with_suffix(".ass")
     ass_path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,7 +111,7 @@ def render_final_video(source, destination, srt_path, title, subtitle, caption_l
                 filters[0] += ","+text_filter(item["text"], f"popup_{i}.txt", popup["font_size"], "white",
                     f"w-(t-{start:g})*200", popup["y"], f":borderw=3:bordercolor=black:enable='gte(t,{start:g})'")
             filters[0] += "[picture]"
-            inputs, index, video = ["-i", str(source)], 1, "[picture]"
+            inputs, index, video = ["-ss", str(source_start), "-i", str(source)], 1, "[picture]"
             if gif_path is not None:
                 gif = Path(gif_path).resolve()
                 if not gif.is_file():

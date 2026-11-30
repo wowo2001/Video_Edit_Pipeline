@@ -1,3 +1,4 @@
+import argparse
 import shutil
 from pathlib import Path
 
@@ -12,7 +13,11 @@ from pipeline.audio import (
     mix_narration_audio,
     resolve_background_music,
 )
-from pipeline.download import download_scene_videos
+from pipeline.download import download_scene_videos, download_s3_video
+from pipeline.final_render import render_final_video
+from pipeline.search_layout import (search_profile_path, choose_search_profile,
+                                    validate_search_profile, render_origin_captions)
+from pipeline.source_preprocess import load_json
 from pipeline.scenes import (
     attach_subtitles_to_segments,
     attach_subtitles_to_selected_scenes,
@@ -21,20 +26,64 @@ from pipeline.scenes import (
     NARRATION_ONLY,
 )
 from pipeline.video import (
-    add_gif_overlay,
-    add_subtitles,
-    add_text_overlay,
-    change_resolution,
     concat_video_paths,
     cut_video,
     cut_video_range,
     fit_forward_video_range,
-    blur_regions,
 )
 from services.chatgpt import ChatGPT
 from services.postgresql import PostgresClient
 from services.s3 import S3
 from services.volcengine import Volcengine
+
+
+def task_drama_title(task):
+    title = task.get('剧名') or task.get('drama_title')
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError('任务缺少非空的 剧名 或 drama_title')
+    return title.strip()
+
+
+def prepare_search_profiles(tasks, *, edit=False):
+    """Collect all missing layouts before AI/TTS starts, once per drama."""
+    grouped = {}
+    for task in tasks:
+        grouped.setdefault(task_drama_title(task), []).append(task)
+    profiles = {}
+    database = s3 = None
+    for title, jobs in grouped.items():
+        path = search_profile_path(title)
+        initial = None
+        if path.is_file():
+            initial = validate_search_profile(load_json(path), title)
+            if not edit:
+                profiles[title] = initial
+                print(f'Search 复用同剧布局：{path}', flush=True)
+                continue
+        else:
+            print(f'[配置] 未找到「{title}」的 Search 布局，请先配置；将使用第一条任务的视频预览。', flush=True)
+        first = jobs[0]
+        scene_ids = first.get('场景') or first.get('scene_ids')
+        if not scene_ids:
+            raise ValueError('Search 第一条任务缺少场景，无法准备布局预览')
+        database = database or PostgresClient()
+        s3 = s3 or S3()
+        row = next((row for scene_id in scene_ids
+                    if (row := database.search_scene_by_id(scene_id))), None)
+        if row is None:
+            raise ValueError(f'找不到「{title}」第一条任务的场景视频')
+        reference = download_s3_video(row[2], Path('work/search_download_cache'), s3)
+        options = {'batch_count': len(jobs),
+                   'subtitle': first.get('标题') or first.get('subtitle') or '副标题预览'}
+        if initial is not None:
+            options['initial'] = initial
+        if edit:
+            options['configure_only'] = True
+        profile = choose_search_profile(reference, title, path, **options)
+        if profile is None:
+            raise KeyboardInterrupt('已取消 Search 批处理')
+        profiles[title] = validate_search_profile(profile, title)
+    return profiles
 
 
 class SearchPipeline:
@@ -47,6 +96,7 @@ class SearchPipeline:
         self.tts = Volcengine()
         self.background_music = None
         self.background_music_volume = None
+        self.render_profile = None
 
     def _read_media(self):
         media = read_json(self.paths.media) if self.paths.media.exists() else {}
@@ -149,6 +199,7 @@ class SearchPipeline:
             scenes,
             self.paths.search_download_cache,
             self.s3,
+            standardize=False,
         )
 
         media, search_media = self._read_media()
@@ -453,39 +504,6 @@ class SearchPipeline:
         search_media["subtitle_source_video_path"] = source_video
         search_media["post_processing_video_path"] = source_video
         search_media.pop("background_music", None)
-        if self.background_music:
-            music = resolve_background_music(self.background_music)
-            volume = (
-                self.background_music_volume
-                if self.background_music_volume is not None
-                else music.get("default_volume", 0.08)
-            )
-            mix_background_music(
-                source_video,
-                music["path"],
-                self.paths.background_music_video,
-                volume,
-            )
-            search_media["post_processing_video_path"] = str(self.paths.background_music_video)
-            search_media["background_music"] = {
-                "id": music["id"],
-                "name": music["name"],
-                "source_audio_path": str(music["path"]),
-                "volume": float(volume),
-                "mixed_video_path": str(self.paths.background_music_video),
-            }
-        self._write_media(media)
-
-    def _mask_original_subtitles(self):
-        media, search_media = self._read_media()
-        regions = [
-            # Search clips are masked while still 1280x720. Source subtitles
-            # sit in the bottom band (roughly y=620-710), before the pipeline
-            # burns its own yellow subtitles in a later step.
-            {"x": 0, "y": 600, "width": 1280, "height": 120},
-        ]
-        blur_regions(search_media["post_processing_video_path"], self.paths.masked_video, regions)
-        search_media["masked_video_path"] = str(self.paths.masked_video)
         self._write_media(media)
 
     def _export_subtitle_audio(self):
@@ -510,69 +528,50 @@ class SearchPipeline:
             search_media["final_subtitles"]["srt_path"],
         )[0]
 
-    def _add_subtitles(self, subtitle):
+    def _render_final_video(self, drama_title, subtitle, popup_text):
         media, search_media = self._read_media()
-        safe_name = safe_filename(subtitle)
-        add_subtitles(
-            search_media["masked_video_path"],
-            search_media["final_subtitles"]["srt_path"],
-            self.paths.subtitle_video,
-            y=40,
-            font_size=26,
-        )
-        search_media["subtitle_video_path"] = str(self.paths.subtitle_video)
-
-        original_video = self.paths.root / f"{safe_name}_origin.mp4"
-        shutil.copy(self.paths.subtitle_video, original_video)
-        search_media["subtitle_video_origin_path"] = str(original_video)
+        profile = self.render_profile
+        music = resolve_background_music(self.background_music) if self.background_music else None
+        volume = (self.background_music_volume if self.background_music_volume is not None
+                  else music.get('default_volume', .08) if music else .08)
+        settings = {
+            'title': drama_title, 'subtitle': subtitle, 'popup_comments': popup_text,
+            'caption_layout': profile['caption_layout'], 'overlay_layout': profile['overlay_layout'],
+            'background_opacity': profile['background_opacity'], 'speed': 1,
+            'origin': profile['origin'],
+        }
+        search_media['render'] = settings
+        if music:
+            search_media['background_music'] = {'path': str(music['path']), 'volume': float(volume)}
         self._write_media(media)
-        return safe_name, original_video
-
-    def _change_to_vertical_video(self):
-        media, search_media = self._read_media()
-        change_resolution(
-            search_media["subtitle_video_path"],
-            self.paths.changed_resolution_video,
-            width=1080,
-            height=1920,
-            fps=30,
+        result = render_final_video(
+            search_media['concatenated_video_path'], self.paths.final_video,
+            search_media['final_subtitles']['srt_path'], drama_title, subtitle,
+            profile['caption_layout'], popup_text, speed=1,
+            music_path=music['path'] if music else None, music_volume=volume,
+            gif_path=Path(__file__).resolve().parent/'assets/like.gif',
+            ass_path=self.paths.root/'final_render.ass', text_layout=profile['overlay_layout'],
+            background_opacity=profile['background_opacity'],
         )
-        search_media["changed_resolution_video_path"] = str(self.paths.changed_resolution_video)
+        search_media.update(final_video_path=result['path'], final_render=result)
         self._write_media(media)
 
-    def _add_title_and_comments(self, drama_title, subtitle, popup_text):
+    def _export_original_video(self, subtitle):
+        """Retain the native-ratio deliverable with its own caption layout."""
         media, search_media = self._read_media()
-        add_text_overlay(
-            search_media["changed_resolution_video_path"],
-            self.paths.text_overlay_video,
-            drama_title,
-            subtitle,
-            font_size_title=80,
-            font_size_sub=60,
-            title_y=400,
-            sub_y=450,
-            title_color="#FFCC00",
-            sub_color="#FFCC00",
-            popup_text=popup_text,
-            popup_font_size=42,
-            popup_color="#FFFFFF",
-            popup_y=750,
-        )
-        search_media["text_overlay_video_path"] = str(self.paths.text_overlay_video)
+        source = search_media['concatenated_video_path']
+        ass = self.paths.root/'origin_render.ass'
+        render_origin_captions(source, self.paths.subtitle_video,
+            search_media['final_subtitles']['srt_path'], self.render_profile['origin'], ass)
+        original_video = self.paths.root/f'{safe_filename(subtitle)}_origin.mp4'
+        music = search_media.get('background_music')
+        if music:
+            mix_background_music(self.paths.subtitle_video, music['path'], original_video, music['volume'])
+        else:
+            shutil.copy2(self.paths.subtitle_video, original_video)
+        search_media['subtitle_video_origin_path'] = str(original_video)
         self._write_media(media)
-
-    def _add_gif_overlay(self):
-        media, search_media = self._read_media()
-        add_gif_overlay(
-            search_media["text_overlay_video_path"],
-            self.paths.gif_overlay_video,
-            Path("assets") / "like.gif",
-            x=500,
-            y=1500,
-            scale=2.0,
-        )
-        search_media["final_video_path"] = str(self.paths.gif_overlay_video)
-        self._write_media(media)
+        return original_video
 
     def _export_videos(self, safe_name):
         media, search_media = self._read_media()
@@ -582,16 +581,17 @@ class SearchPipeline:
         self._write_media(media)
         return output_path
 
-    def run(self, task):
+    def run(self, task, *, render_profile=None):
         question, scene_ids, subtitle, theme = self._load_task(task)
         advertisement = task.get("广告")
         if advertisement is not None and not isinstance(advertisement, str):
             raise ValueError("广告必须是字符串或 null")
         advertisement = advertisement.strip() if advertisement else None
-        drama_title = task.get("剧名") or task.get("drama_title")
-        if not isinstance(drama_title, str) or not drama_title.strip():
-            raise ValueError("任务缺少非空的 剧名 或 drama_title")
-        drama_title = drama_title.strip()
+        drama_title = task_drama_title(task)
+        self.render_profile = validate_search_profile(
+            render_profile if render_profile is not None else prepare_search_profiles([task])[drama_title],
+            drama_title,
+        )
         self.background_music = task.get("背景音乐") or task.get("background_music")
         self.background_music_volume = (
             task.get("background_music_volume")
@@ -605,7 +605,7 @@ class SearchPipeline:
         self._select_scenes(question, theme)
         print("========== 03. AI 拆分场景片段并选取对白 ==========")
         self._build_segments(theme)
-        print("========== 04. 下载并标准化场景源视频 ==========")
+        print("========== 04. 下载已预处理的场景母版（直接使用） ==========")
         self._download_scene_sources()
         print("========== 05. 生成 Hook 与场景解说 ==========")
         self._generate_hook_and_narration(theme, advertisement=advertisement)
@@ -619,44 +619,46 @@ class SearchPipeline:
         self._concat_videos()
         print("========== 10. 准备后处理视频（Search 不加速） ==========")
         self._prepare_post_processing_video()
-        print("========== 11. 遮挡原视频字幕 ==========")
-        self._mask_original_subtitles()
-        print("========== 12. 导出字幕识别音频（不含背景音乐） ==========")
+        print("========== 11. 导出字幕识别音频（不含背景音乐） ==========")
         self._export_subtitle_audio()
-        print("========== 13. 识别成片语音并生成字幕 ==========")
+        print("========== 12. 识别成片语音并生成字幕 ==========")
         self._transcribe_subtitle_audio()
-        print("========== 14. AI 修正成片字幕 ==========")
+        print("========== 13. AI 修正成片字幕 ==========")
         popup_text = self._fix_final_subtitles()
-        print("========== 15. 添加字幕并保留原比例成片 ==========")
-        safe_name, original_video = self._add_subtitles(subtitle)
-        print("========== 16. 转换为竖屏分辨率 ==========")
-        self._change_to_vertical_video()
-        print("========== 17. 添加标题、副标题与弹幕文案 ==========")
-        self._add_title_and_comments(drama_title, subtitle, popup_text)
-        print("========== 18. 添加 GIF 动画 ==========")
-        self._add_gif_overlay()
-        print("========== 19. 导出成片 ==========")
-        output_path = self._export_videos(safe_name)
+        print("========== 14. 一次渲染竖屏、字幕、标题、弹幕、GIF 与背景音乐 ==========")
+        self._render_final_video(drama_title, subtitle, popup_text)
+        print("========== 15. 导出原比例字幕成片 ==========")
+        original_video = self._export_original_video(subtitle)
+        print("========== 16. 导出竖屏成片 ==========")
+        output_path = self._export_videos(safe_filename(subtitle))
 
         from services.google_drive import upload_to_drive
 
-        print("========== 20. 上传成片 ==========")
+        print("========== 17. 上传成片 ==========")
         upload_to_drive(output_path, folder_name=drama_title)
         upload_to_drive(original_video, folder_name=drama_title)
         finish_llm_cost_report(self.paths.llm_cost_report)
 
 
-def main():
-    tasks = read_json(ProjectPaths().search_task_file)
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Search：按剧名配置布局并批量制作解说')
+    parser.add_argument('--tasks', type=Path, default=Path('question.json'))
+    parser.add_argument('--configure-only', action='store_true', help='打开布局窗口，只保存配置')
+    args = parser.parse_args(argv)
+    tasks = read_json(args.tasks)
     if not isinstance(tasks, list):
         raise ValueError("question.json 必须是任务对象列表。")
 
+    profiles = prepare_search_profiles(tasks, edit=args.configure_only)
+    if args.configure_only:
+        print('Search 布局已保存。本次没有启动制作或上传。')
+        return
     print(f"📦 Total search jobs: {len(tasks)}")
     for index, task in enumerate(tasks, start=1):
         job_name = safe_filename(task.get("标题") or task.get("subtitle") or f"search_{index}")
         project_paths = ProjectPaths(Path("work") / f"{index:03d}_{job_name}")
         print(f"\n▶ Search job {index}/{len(tasks)}")
-        SearchPipeline(project_paths).run(task)
+        SearchPipeline(project_paths).run(task, render_profile=profiles[task_drama_title(task)])
 
     print("\n🎬 ALL SEARCH JOBS DONE")
 
