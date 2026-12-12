@@ -84,7 +84,6 @@ class ChatGPT:
         options = {'reasoning_effort': reasoning_effort} if reasoning_effort is not None else {}
         response = self.client.chat.completions.create(
             model=model, messages=[{"role": "user", "content": prompt}], **options
-            model=model, messages=[{"role": "user", "content": prompt}], **options
         )
         record_llm_usage(self.usage_report_path, self.provider, stage, model, response.usage)
         return response.choices[0].message.content
