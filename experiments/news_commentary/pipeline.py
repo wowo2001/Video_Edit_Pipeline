@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 from core.path import ProjectPaths
 from core.utils import read_json, write_json, safe_json_parse
 from services.chatgpt import ChatGPT
-from experiments.news_commentary.prompt import build_prompt
+from experiments.news_commentary.prompt_v2 import build_prompt
 
 
 def save(value, path):
