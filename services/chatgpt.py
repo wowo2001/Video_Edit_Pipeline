@@ -82,10 +82,11 @@ class ChatGPT:
             caller = caller.f_back
         return self.config["models"][caller.f_code.co_name]
 
-    def _complete(self, prompt):
+    def _complete(self, prompt, *, reasoning_effort=None):
         stage, model = self._calling_stage(), self._model()
+        options = {'reasoning_effort': reasoning_effort} if reasoning_effort is not None else {}
         response = self.client.chat.completions.create(
-            model=model, messages=[{"role": "user", "content": prompt}]
+            model=model, messages=[{"role": "user", "content": prompt}], **options
         )
         record_llm_usage(self.usage_report_path, self.provider, stage, model, response.usage)
         return response.choices[0].message.content

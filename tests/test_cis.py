@@ -26,6 +26,17 @@ class CISTests(unittest.TestCase):
         self.assertEqual(rows[0]['published_at'],'2026-11-08T00:00:00+11:00')
         self.assertEqual(rows[0]['thumbnail_url'],'https://www.cis.org.au/image.png')
 
+    def test_abbreviated_month_and_sydney_timezone(self):
+        page = MagicMock()
+        page.locator.return_value.count.return_value = 0
+        for date, expected in [('Dec 3, 2026', '2026-12-03T00:00:00+11:00'),
+                               ('Jul 3, 2026', '2026-07-03T00:00:00+10:00')]:
+            with self.subTest(date=date):
+                page.locator.return_value.evaluate_all.return_value = [
+                    dict(title='Title', date=date, url='/commentary/opinion/test/', image=None)]
+                rows, _ = parse_listing(page, DEFAULT_URL)
+                self.assertEqual(rows[0]['published_at'], expected)
+
     @patch('services.cis.sync_playwright')
     @patch('services.cis.load')
     @patch('services.cis.parse_listing')

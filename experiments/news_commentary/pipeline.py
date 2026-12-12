@@ -25,7 +25,8 @@ class Planner(ChatGPT):
             **self.config['models'], 'plan_parliament_commentary': 'gpt-6.1-sol'}}
 
     def plan_parliament_commentary(self, catalog, angle='', advertisement=''):
-        return safe_json_parse(self._complete(build_prompt(catalog, angle, advertisement)))
+        return safe_json_parse(self._complete(
+            build_prompt(catalog, angle, advertisement), reasoning_effort='high'))
 
 
 def expand_indices(indices, count):
