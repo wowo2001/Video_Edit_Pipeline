@@ -335,6 +335,7 @@ class SearchPipeline:
                             subtitles,
                             narration_duration,
                             output_path,
+                            keep_gaps=True,
                         )
                     )
                     content_end = ms_to_seconds(subtitles[-1]["end_time"])
@@ -385,6 +386,7 @@ class SearchPipeline:
                 ms_to_seconds(hook.get("hook_length", 0)),
                 self.paths.clips / "hook.mp4",
                 narration_position="after",
+                keep_gaps=False,
             )
         )
         self._write_media(media)

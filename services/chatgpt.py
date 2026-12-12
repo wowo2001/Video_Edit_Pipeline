@@ -153,7 +153,8 @@ class ChatGPT:
         candidates = [{"scene_id": scene["scene_id"], "summary": scene["summary"]} for scene in scenes]
         prompt = SELECT_SCENE_PROMPT.format(question=question, theme=theme,
                                             candidates=json.dumps(candidates, ensure_ascii=False, indent=2))
-        result = safe_json_parse(self._complete(prompt))
+        options = {"reasoning_effort": "high"} if self.provider == "openai" else {}
+        result = safe_json_parse(self._complete(prompt, **options))
         write_json(result, output_path, ensure_ascii=False, indent=2)
 
     def split_scene_segment(self, theme, scene):
@@ -167,7 +168,8 @@ class ChatGPT:
                                                    subtitles=scene["subtitles_plain_text"], task=scene["task"],
                                                    max_segments=scene.get("max_segments", 2),
                                                    ending_requirement=ending_requirement)
-        return safe_json_parse(self._complete(prompt))
+        options = {"reasoning_effort": "high"} if self.provider == "openai" else {}
+        return safe_json_parse(self._complete(prompt, **options))
 
     def refine_narration(self, scene_path, advertisement=None):
         scenes = read_json(scene_path)
