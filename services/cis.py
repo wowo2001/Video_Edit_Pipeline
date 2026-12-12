@@ -40,7 +40,10 @@ def parse_listing(page, url):
     for row in rows:
         if not row['title'] or not row['date'] or not row['url']:
             raise ValueError('CIS 条目缺少标题、链接或日期')
-        date = datetime.strptime(row['date'], '%B %d, %Y').date()
+        try:
+            date = datetime.strptime(row['date'], '%b %d, %Y').date()
+        except ValueError:
+            date = datetime.strptime(row['date'], '%B %d, %Y').date()
         link = urljoin(url, row['url']).split('#')[0]
         validate_url(link, article=True)
         output.append(dict(video_id='cis_'+hashlib.sha256(link.encode()).hexdigest()[:16],

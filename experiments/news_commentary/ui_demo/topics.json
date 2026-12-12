@@ -618,6 +618,13 @@
         "label": "AFR Policy",
         "screen": true,
         "days": 2
+      },
+      {
+        "module": "cis",
+        "url": "https://www.cis.org.au/commentary/opinions/",
+        "label": "CIS",
+        "screen": true,
+        "days": 2
       }
     ]
   }
